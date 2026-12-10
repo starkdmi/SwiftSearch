@@ -3,14 +3,15 @@ import Foundation
 import MLXLMCommon
 import MLXVLM
 import SemanticSearch
+import SemanticSearchApple
 
 @preconcurrency import MLX
 
 /// Captions images with an MLX vision-language model.
 ///
 /// The default is SmolVLM2-500M with a short caption prompt, greedy decoding
-/// and a tile-aware resize. ``lfm25VL450M`` is the faster, lighter
-/// alternative, under a licence with a revenue limit. Any VLM the MLX runtime
+/// and the whole picture on its tiling canvas. ``lfm25VL450M`` is the faster,
+/// lighter alternative, under a licence with a revenue limit. Any VLM the MLX runtime
 /// loads can be swapped in through ``Configuration/model`` and
 /// ``Configuration/prompt``; both are part of the fingerprint, so changing
 /// either re-captions on the next ingest.
@@ -27,11 +28,13 @@ public actor MLXImageCaptioner: ImageCaptioner {
         private var chosenPrompt: String?
         public var maximumTokens: Int
         /// Longest side the image is reduced to before the model sees it.
-        /// SmolVLM's processor then scales it onto its full tiling canvas
-        /// (2048 pixels, 512-pixel tiles) however small it is, so this sets
-        /// how much detail the tiles hold, not how many there are. LFM2-VL's
-        /// resizes what it gets to 64–256 tokens, or cuts an image over
-        /// 2 × 512² pixels (~724²) into 512-pixel tiles and a thumbnail.
+        /// LFM2-VL's processor resizes what it gets to 64–256 tokens, or cuts
+        /// an image over 2 × 512² pixels (~724²) into 512-pixel tiles and a
+        /// thumbnail, so this bounds how many tiles a picture costs. SmolVLM's
+        /// scales every image onto its full tiling canvas (2048 pixels,
+        /// 512-pixel tiles) however small it is: reducing one first buys no
+        /// tiles and loses their detail, so a model with a tiling canvas is
+        /// given the image whole and this does not apply to it.
         public var maximumDimension: Int
         /// Language the model writes in. SmolVLM2 and LFM2.5-VL answer in
         /// English.
@@ -52,6 +55,10 @@ public actor MLXImageCaptioner: ImageCaptioner {
 
         static func isLFM2VL(_ model: ModelReference) -> Bool {
             model.identity.lowercased().contains("lfm2")
+        }
+
+        static func isSmolVLM(_ model: ModelReference) -> Bool {
+            model.identity.lowercased().contains("smolvlm")
         }
 
         /// `prompt` defaults to the model's own (``defaultPrompt(for:)``).
@@ -118,6 +125,15 @@ public actor MLXImageCaptioner: ImageCaptioner {
             hasher.append(configuration.maximumTokens)
             hasher.append(configuration.maximumDimension)
             hasher.append("greedy")
+            // SmolVLM's captions were of an image reduced before it was put
+            // on the canvas; they are of the image itself now. Appended for
+            // it alone, so the others' fingerprints stay as they were. By
+            // the name, as the prompt is chosen: the canvas is only known
+            // once the model's files are, and a fingerprint cannot wait for
+            // them.
+            if Configuration.isSmolVLM(configuration.model) {
+                hasher.append("canvas.full-size")
+            }
         }
     }
 
@@ -161,9 +177,12 @@ public actor MLXImageCaptioner: ImageCaptioner {
         guard let container else {
             throw SemanticSearchError.providerNotPrepared(configuration.model.identity)
         }
-        var prepared = try preparedImage(image)
+        let prepared: CIImage
         if let tilingCanvas {
-            prepared = Self.onCanvas(prepared, tilingCanvas)
+            let canvas = Self.onCanvas(try ReferenceImage.pixels(image), tilingCanvas)
+            prepared = CIImage(cgImage: try canvas.cgImage())
+        } else {
+            prepared = try preparedImage(image)
         }
         let input = UserInput(chat: [.user(configuration.prompt, images: [.ciImage(prepared)])])
         let box = UncheckedBox(input)
@@ -217,11 +236,12 @@ public actor MLXImageCaptioner: ImageCaptioner {
         return CIImage(cgImage: rendered)
     }
 
-    /// SmolVLM works in 512-pixel tiles, so aim the long side at
-    /// `maximumLongSide`, but if that leaves the short side just over one tile
-    /// (512…640) shrink until it is one tile — the extra row of tiles costs as
-    /// much as the first and sees a sliver. Never upscales; the long side lands
-    /// on a 32-pixel grid. `nil` when the image is already small enough.
+    /// For a model that cuts 512-pixel tiles by the image's size: aim the long
+    /// side at `maximumLongSide`, but if that leaves the short side just over
+    /// one tile (512…640) shrink until it is one tile — the extra row of tiles
+    /// costs as much as the first and sees a sliver. Never upscales; the long
+    /// side lands on a 32-pixel grid. `nil` when the image is already small
+    /// enough.
     static func preferredSize(
         width: Int, height: Int, maximumLongSide: Int = 1_024, tile: Int = 512,
         alignment: Int = 32
@@ -254,9 +274,9 @@ public actor MLXImageCaptioner: ImageCaptioner {
     /// The canvas an Idefics3-style processor (SmolVLM) cuts into tiles: the
     /// long side resized to `size.longest_edge`, both sides rounded up to a
     /// whole tile of `max_image_size.longest_edge`.
-    struct TilingCanvas: Sendable {
-        var longestEdge: CGFloat
-        var tile: CGFloat
+    struct TilingCanvas: Sendable, Equatable {
+        var longestEdge: Int
+        var tile: Int
     }
 
     static func modelType(in directory: URL) -> String? {
@@ -283,41 +303,88 @@ public actor MLXImageCaptioner: ImageCaptioner {
             let tile = preprocessor.max_image_size?.longest_edge,
             longest > 0, tile > 0
         else { return nil }
-        return TilingCanvas(longestEdge: CGFloat(longest), tile: CGFloat(tile))
+        return TilingCanvas(longestEdge: longest, tile: tile)
     }
 
-    /// The image resized onto the full canvas, smaller images included.
+    /// The two sizes transformers' Idefics3 image processor resizes an image
+    /// to before it cuts tiles: `fitted`, its long side at the canvas's
+    /// longest edge (`resize`), then `canvas`, both sides up to whole tiles
+    /// (`resize_for_vision_encoder`).
     ///
-    /// Hugging Face's processor scales every image to the canvas, and so did
-    /// mlx-swift-lm until 3.x stopped enlarging small ones (its #208): a 16:9
-    /// keyframe then goes in as 4 tiles instead of 12 and is captioned in half
-    /// the time — and worse: searching paraphrases of what a frame shows found
-    /// it measurably less often. The size and the Lanczos resample are the
-    /// processor's own, so 3.x resamples this at scale 1 and cuts the tiles 2.x
-    /// cut.
-    static func onCanvas(_ image: CIImage, _ canvas: TilingCanvas) -> CIImage {
-        let size = image.extent.size
-        guard size.width > 0, size.height > 0 else { return image }
-        let fitted = MediaProcessing.bestFit(
-            size, in: CGSize(width: canvas.longestEdge, height: canvas.longestEdge))
-        let aspectRatio = fitted.width / fitted.height
-        let target: CGSize
-        if size.width >= size.height {
-            let width = ceil(fitted.width / canvas.tile) * canvas.tile
-            target = CGSize(
-                width: width, height: ceil(width / aspectRatio / canvas.tile) * canvas.tile)
+    /// Its arithmetic, step for step: the short side is truncated, not
+    /// rounded, and made even, and the canvas is sized from the fitted
+    /// image's aspect ratio, not the original's. A 5000×2501 picture is
+    /// fitted to 2048×1024 and stays two tiles high, where the original's
+    /// ratio asks for 1024.4 pixels and a third row.
+    static func canvasSizes(width: Int, height: Int, _ canvas: TilingCanvas) -> (
+        fitted: (width: Int, height: Int), canvas: (width: Int, height: Int)
+    ) {
+        // `_resize_output_size_rescale_to_max_len`.
+        var fitted = (width: width, height: height)
+        let aspectRatio = Double(width) / Double(height)
+        if width >= height {
+            fitted.width = canvas.longestEdge
+            fitted.height = Int(Double(fitted.width) / aspectRatio)
+            if fitted.height % 2 != 0 { fitted.height += 1 }
         } else {
-            let height = ceil(fitted.height / canvas.tile) * canvas.tile
-            target = CGSize(
-                width: ceil(height * aspectRatio / canvas.tile) * canvas.tile, height: height)
+            fitted.height = canvas.longestEdge
+            fitted.width = Int(Double(fitted.height) * aspectRatio)
+            if fitted.width % 2 != 0 { fitted.width += 1 }
         }
-        guard target != size else { return image }
-        // Resampled between the sRGB tone curve and its inverse, because the
-        // processor applies the curve before it resamples: the pixels are
-        // 2.x's. The captions still differ from 2.x's on some frames — MLX
-        // 0.32's arithmetic and a bf16 vision tower move greedy decoding — and
-        // score within the run-to-run spread.
-        return MediaProcessing.resampleLanczos(image.toSRGB(), to: target).toLinear()
+        fitted = (max(fitted.width, 1), max(fitted.height, 1))
+
+        // `_resize_output_size_scale_below_upper_bound`: nothing past 4096,
+        // whatever the configuration asks for.
+        let upperBound = 4_096
+        let fittedRatio = Double(fitted.width) / Double(fitted.height)
+        if fitted.width >= fitted.height, fitted.width > upperBound {
+            fitted = (upperBound, max(Int(Double(upperBound) / fittedRatio), 1))
+        } else if fitted.height > fitted.width, fitted.height > upperBound {
+            fitted = (max(Int(Double(upperBound) * fittedRatio), 1), upperBound)
+        }
+
+        // `resize_for_vision_encoder`.
+        func wholeTiles(_ side: Int) -> Int {
+            max((side + canvas.tile - 1) / canvas.tile, 1) * canvas.tile
+        }
+        let ratio = Double(fitted.width) / Double(fitted.height)
+        var whole = fitted
+        if fitted.width >= fitted.height {
+            whole.width = wholeTiles(fitted.width)
+            whole.height = wholeTiles(Int(Double(whole.width) / ratio))
+        } else {
+            whole.height = wholeTiles(fitted.height)
+            whole.width = wholeTiles(Int(Double(whole.height) * ratio))
+        }
+        return (fitted, whole)
+    }
+
+    /// The image on the canvas, as the reference processor puts it there:
+    /// two Lanczos resizes of the whole picture, each Pillow's.
+    ///
+    /// Hugging Face's processor scales every image to the canvas, smaller
+    /// ones included, and so did mlx-swift-lm until 3.x stopped enlarging
+    /// small ones (its #208): a 16:9 keyframe then goes in as 4 tiles
+    /// instead of 12 and is captioned in half the time — and worse:
+    /// searching paraphrases of what a frame shows found it measurably less
+    /// often. Handed an image that is already the canvas, 3.x resamples it
+    /// at scale 1 and cuts the reference's tiles.
+    ///
+    /// The whole picture, not one reduced to 1,024 pixels first, as it was:
+    /// that put a 4,032-pixel photograph on the canvas from a quarter of
+    /// its pixels a side, and a 1,024×576 frame from 896×504. And Pillow's
+    /// resampler in the reference's two steps, not one pass of Core Image's
+    /// Lanczos: the canvas is the reference's, byte for byte
+    /// (`testTilingCanvasIsTheReferenceProcessors`).
+    static func onCanvas(_ pixels: ReferenceImage.Pixels, _ canvas: TilingCanvas)
+        -> ReferenceImage.Pixels
+    {
+        guard pixels.width > 0, pixels.height > 0 else { return pixels }
+        let sizes = canvasSizes(width: pixels.width, height: pixels.height, canvas)
+        return
+            pixels
+            .resized(width: sizes.fitted.width, height: sizes.fitted.height, filter: .lanczos)
+            .resized(width: sizes.canvas.width, height: sizes.canvas.height, filter: .lanczos)
     }
 }
 

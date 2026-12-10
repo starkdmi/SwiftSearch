@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SemanticSearch
 import SemanticSearchApple
@@ -9,8 +10,9 @@ import XCTest
 /// The captioner on its own.
 final class CaptionIntegrationTests: XCTestCase {
 
-    /// Pure; runs without the gate. A picture is brought down to a 1024 long
-    /// side, and further when that leaves its short side just over a tile.
+    /// Pure; runs without the gate. For a model whose tiles follow the
+    /// image's size, a picture is brought down to a 1024 long side, and
+    /// further when that leaves its short side just over a tile.
     func testCaptionImageSizeFitsTheVisionTiles() {
         func size(_ width: Int, _ height: Int) -> [Int]? {
             MLXImageCaptioner.preferredSize(width: width, height: height).map {
@@ -54,6 +56,90 @@ final class CaptionIntegrationTests: XCTestCase {
         let captioner = ModelProfile.Captioning.captioner(model: MLXImageCaptioner.lfm25VL450M)
         let prompt = await captioner.configuration.prompt
         XCTAssertEqual(prompt, "Describe this image in one sentence.")
+    }
+
+    /// Pure. The canvas a SmolVLM image is put on, against transformers'
+    /// `SmolVLMImageProcessorPil` under SmolVLM2's `preprocessor_config.json`:
+    /// the sizes of its two resizes, and the SHA-256 of the canvas's bytes
+    /// (`Fixtures/reference-images/smolvlm-canvas.py`, transformers 5.19.0,
+    /// Pillow 13.0.0). The generated pictures are the script's
+    /// `noise:<size>:<seed>`.
+    func testTilingCanvasIsTheReferenceProcessors() throws {
+        let canvas = MLXImageCaptioner.TilingCanvas(longestEdge: 2_048, tile: 512)
+        func sizes(_ width: Int, _ height: Int) -> [Int] {
+            let (fitted, whole) = MLXImageCaptioner.canvasSizes(
+                width: width, height: height, canvas)
+            return [fitted.width, fitted.height, whole.width, whole.height]
+        }
+        XCTAssertEqual(sizes(1_920, 1_080), [2_048, 1_152, 2_048, 1_536])
+        XCTAssertEqual(sizes(1_024, 576), [2_048, 1_152, 2_048, 1_536])
+        XCTAssertEqual(sizes(576, 1_024), [1_152, 2_048, 1_536, 2_048])
+        XCTAssertEqual(sizes(4_032, 3_024), [2_048, 1_536, 2_048, 1_536])
+        XCTAssertEqual(sizes(850, 1_100), [1_582, 2_048, 2_048, 2_048])
+        // The short side is truncated and made even: 1,026, not 1,025.
+        XCTAssertEqual(sizes(1_000, 501), [2_048, 1_026, 2_048, 1_536])
+        // Two tiles high. The original's ratio would ask for 1,024.4 pixels.
+        XCTAssertEqual(sizes(5_000, 2_501), [2_048, 1_024, 2_048, 1_024])
+        XCTAssertEqual(sizes(300, 2_100), [292, 2_048, 512, 2_048])
+
+        func noise(_ width: Int, _ height: Int, seed: UInt32) -> ReferenceImage.Pixels {
+            var state = seed
+            var bytes = [UInt8](repeating: 0, count: width * height * 3)
+            var index = 0
+            while index < bytes.count {
+                state = state &* 1_664_525 &+ 1_013_904_223
+                bytes[index] = UInt8(state >> 24)
+                index += 1
+            }
+            return ReferenceImage.Pixels(width: width, height: height, rgb: Data(bytes))
+        }
+        func fixture(_ directory: String, _ name: String) throws -> ReferenceImage.Pixels {
+            let url = try XCTUnwrap(
+                Bundle.module.url(
+                    forResource: (name as NSString).deletingPathExtension,
+                    withExtension: (name as NSString).pathExtension,
+                    subdirectory: "Fixtures/" + directory),
+                "fixture \(directory)/\(name) is not in the test bundle")
+            return try ReferenceImage.pixels(.fileURL(url))
+        }
+        let expected: [(name: String, pixels: ReferenceImage.Pixels, sha256: String)] = [
+            // Enlarged: a page and a small JPEG.
+            (
+                "bramble-recipe.png", try fixture("library", "bramble-recipe.png"),
+                "df77de52c43fcc68b15df2ac93859e41c1ce3361eb8430d6c7a65cb63f3809c2"
+            ),
+            (
+                "ycc420-q75-61x47.jpg", try fixture("reference-images", "ycc420-q75-61x47.jpg"),
+                "cf144eb399ff29b87f9e63057a7e66ccf0b5b254e7771f7deac1b47384a1c780"
+            ),
+            // Reduced, then its short side enlarged to whole tiles.
+            (
+                "noise 2600x1463", noise(2_600, 1_463, seed: 7),
+                "244fadc37df93e7a52e7b458cdddfff711b2f6d396ce01e037f3e16cb8a7ed20"
+            ),
+            // A tall strip: Pillow 13 runs its vertical pass first here, and
+            // an earlier Pillow gives other bytes.
+            (
+                "noise 300x2100", noise(300, 2_100, seed: 9),
+                "acf099290dca1faa7041c6254ffbdb2eee663f46e25c2d9c9beb77b3cdaabe23"
+            ),
+        ]
+        for (name, pixels, sha256) in expected {
+            let placed = MLXImageCaptioner.onCanvas(pixels, canvas)
+            let sizes = MLXImageCaptioner.canvasSizes(
+                width: pixels.width, height: pixels.height, canvas)
+            XCTAssertEqual(placed.width, sizes.canvas.width, name)
+            XCTAssertEqual(placed.height, sizes.canvas.height, name)
+            XCTAssertEqual(
+                SHA256.hash(data: placed.rgb).map { String(format: "%02x", $0) }.joined(),
+                sha256, name)
+        }
+
+        // SmolVLM's captions are of another picture than before; the others'
+        // are not, and keep their fingerprint.
+        typealias Configuration = MLXImageCaptioner.Configuration
+        XCTAssertTrue(Configuration.isSmolVLM(MLXImageCaptioner.smolVLM2))
+        XCTAssertFalse(Configuration.isSmolVLM(MLXImageCaptioner.lfm25VL450M))
     }
 
     func testCaptionsARenderedScene() async throws {
