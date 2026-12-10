@@ -629,10 +629,17 @@ private struct Decoder {
                     while by < blocksY {
                         var bx = 0
                         while bx < blocksX {
+                            // The stream ended inside this block: stop here.
+                            // Past its end the reader supplies zero bits,
+                            // which decode as valid blocks, and a photograph
+                            // cut short would be decoded to its last row
+                            // only to be refused.
                             guard
                                 decodeBlock(
                                     dc: members[member].dc, ac: members[member].ac,
-                                    predictor: &members[member].dcPredictor, into: coefficients)
+                                    predictor: &members[member].dcPredictor,
+                                    into: coefficients),
+                                !truncated
                             else { return false }
                             inverseDCT(
                                 coefficients, quant: members[member].quant,
