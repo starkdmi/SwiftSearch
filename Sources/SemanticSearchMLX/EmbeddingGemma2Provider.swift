@@ -2,10 +2,10 @@ import AVFoundation
 import CoreGraphics
 import CoreImage
 import Foundation
-import ImageIO
 import MLXLMCommon
 import MLXVLM
 import SemanticSearch
+import SemanticSearchApple
 
 @preconcurrency import MLX
 
@@ -30,9 +30,10 @@ import SemanticSearch
 ///   the text is cut to ``Configuration/maximumInputTokens`` keeping the head
 ///   and `<eos>`, as the reference tokenizer truncates, and the cut is
 ///   reported.
-/// - **The image processor ignores EXIF orientation and colour-manages
-///   embedded profiles.** Images are decoded here the way PIL reads them
-///   (`decodedImage(_:)`).
+/// - **The image processor ignores EXIF orientation, colour-manages
+///   embedded profiles, and decodes and resizes with Core Image.** Images
+///   are decoded and resized here as Pillow does both
+///   (`imagePixels(_:_:)`).
 ///
 /// Pooling is the model's own: a masked mean over every real token — prompt,
 /// `<bos>` and `<eos>` included, padding excluded — then the 512→768
@@ -113,11 +114,15 @@ public actor EmbeddingGemma2Provider: EmbeddingProvider {
     /// sentence-transformers prompts; placeholders in text as padding; 280
     /// image tokens; video at 1 fps, up to 32 frames, 140 tokens each; audio
     /// at 16 kHz, its first 30 s; media unprompted; text before media; images
-    /// oriented, read as sRGB, alpha dropped. `load(directory:vision:audio:)`
-    /// refuses a checkpoint whose processor config says otherwise.
+    /// oriented, their stored values, alpha dropped, decoded and resized as
+    /// Pillow does. `load(directory:vision:audio:)` refuses a checkpoint
+    /// whose processor config says otherwise.
+    ///
+    /// v2: images are Pillow's pixels (`imagePixels(_:_:)`). Under v1 they
+    /// were Core Image's, and on macOS 27.2 black.
     private static let preprocessingVersion =
-        "embeddinggemma2.v1.prompts-st.placeholders-pad.img280.vid-fps1-max32-tok140"
-        + ".aud16k-30s.media-unprompted.text-first.exif-srgb-noalpha"
+        "embeddinggemma2.v2.prompts-st.placeholders-pad.img280.vid-fps1-max32-tok140"
+        + ".aud16k-30s.media-unprompted.text-first.exif-stored-noalpha.pillow"
 
     /// Everything `prepare()` loads, dropped together by `release()`.
     ///
@@ -445,14 +450,7 @@ public actor EmbeddingGemma2Provider: EmbeddingProvider {
             }
             for payload in input.images {
                 try Task.checkCancellation()
-                // Decoded and rendered to float at full size before the
-                // resize: ~32 bytes a source pixel at the peak, ~1.5 GB for a
-                // 48 MP photo, beside the model. Not decoded smaller: ImageIO's
-                // downsampling filters the pixels the reference resizes from,
-                // which wants measuring against the reference and a new
-                // `preprocessingVersion` before it is done.
-                let image = try Self.decodedImage(payload)
-                let pixels = try imageProcessor.pixels(for: .ciImage(image)).pixels
+                let pixels = try Self.imagePixels(payload, imageProcessor.configuration)
                 guard let features = loaded.model.imageFeatures(pixels) else {
                     return EmbeddingOutput(vector: [])
                 }
@@ -507,86 +505,65 @@ public actor EmbeddingGemma2Provider: EmbeddingProvider {
         }
     }
 
-    /// An image as the reference reads it, for the runtime's processor.
-    ///
-    /// The processor takes `CIImage(contentsOf:)` as it comes: EXIF
-    /// orientation unapplied, the embedded profile colour-managed — a Display
-    /// P3 photo arrives converted to sRGB. The reference opens files with
-    /// PIL: transformers' `load_image` applies the EXIF orientation, the
-    /// stored values are used as they are, and `convert("RGB")` drops alpha
-    /// without compositing, so a transparent pixel keeps the colour it was
-    /// stored with. Core Image cannot be asked for that: it premultiplies
-    /// any alpha it is handed, and a pixel with none comes back black — the
-    /// white background of a transparent logo turns black. So the decoded
-    /// bitmap is relabelled before Core Image sees it (`storedRGB(_:)`) and
-    /// then turned upright.
-    ///
-    /// What cannot be relabelled is read as Core Image reads it: grey and
-    /// other colour models colour-managed, and an alpha ImageIO has already
-    /// premultiplied divided back out, its fully transparent pixels black.
-    static func decodedImage(_ payload: ImagePayload) throws -> CIImage {
-        let source: CGImageSource?
-        switch payload {
-        case .fileURL(let url): source = CGImageSourceCreateWithURL(url as CFURL, nil)
-        case .encoded(let data, _): source = CGImageSourceCreateWithData(data as CFData, nil)
-        }
-        guard let source,
-            let decoded = CGImageSourceCreateImageAtIndex(
-                source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else {
-            throw SemanticSearchError.unsupportedContent(
-                itemID: "image", detail: "image could not be decoded")
-        }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let orientation =
-            (properties?[kCGImagePropertyOrientation] as? NSNumber)
-            .flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
-
-        let image = CIImage(cgImage: storedRGB(decoded) ?? decoded).oriented(orientation)
-        guard !image.extent.isEmpty, !image.extent.isInfinite else {
-            throw SemanticSearchError.unsupportedContent(
-                itemID: "image", detail: "image could not be decoded")
-        }
-        // An identity for a relabelled image, which is opaque by now; for a
-        // premultiplied one, a half-transparent pixel keeps its colour
-        // instead of fading towards black.
-        return image.unpremultiplyingAlpha().settingAlphaOne(in: image.extent)
-            .cropped(to: image.extent)
+    /// `[1, 3, H, W]` pixels in `0...1` of one image, for the vision tower.
+    private static func imagePixels(
+        _ payload: ImagePayload, _ configuration: Gemma4ProcessorConfiguration
+    ) throws -> MLXArray {
+        let image = try imageValues(payload, configuration)
+        return MLXArray(image.values, [1, image.height, image.width, 3]).transposed(0, 3, 1, 2)
     }
 
-    /// `image`'s own bytes declared sRGB, whatever its profile says, with a
-    /// straight alpha channel skipped rather than read; `nil` when it is not
-    /// RGB or CoreGraphics refuses the layout. A premultiplied alpha is left
-    /// alone: the colour is already scaled by it, and skipping it would
-    /// darken every translucent pixel.
+    /// One image's values in `0...1`, row-major with three to a pixel, as
+    /// the reference's Pillow image processor (`Gemma4ImageProcessorPil`)
+    /// makes them.
     ///
-    /// The relabelled image is built over a copy of the decoded bytes, not over
-    /// `image`'s own data provider. That provider is ImageIO's, and on macOS
-    /// 27.2 a second image built on it — even with the same layout and colour
-    /// space — draws correctly in Core Graphics and renders as zeros in Core
-    /// Image, so every pixel reached the model black. The copy is 4 bytes a
-    /// pixel, beside the ~32 the float render already takes.
-    private static func storedRGB(_ image: CGImage) -> CGImage? {
-        guard image.colorSpace?.model == .rgb,
-            let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
-            let bytes = image.dataProvider?.data,
-            let provider = CGDataProvider(data: bytes)
-        else { return nil }
-        let alpha: CGImageAlphaInfo
-        switch image.alphaInfo {
-        case .last: alpha = .noneSkipLast
-        case .first: alpha = .noneSkipFirst
-        default: alpha = image.alphaInfo
+    /// The runtime's processor takes `CIImage(contentsOf:)` as it comes —
+    /// EXIF orientation unapplied, a Display P3 photo converted to sRGB,
+    /// alpha premultiplied so that a transparent logo's background turns
+    /// black, a JPEG as ImageIO decodes it — and resizes in float, rounding
+    /// once. The reference opens files with Pillow: transformers'
+    /// `load_image` applies the orientation, the stored values are the
+    /// pixels, `convert("RGB")` drops alpha without compositing, a JPEG is
+    /// libjpeg-turbo's decode, and `Image.resize` rounds to 8 bits after
+    /// each of its two passes. `ReferenceImage` does each of those, so the
+    /// values are the reference's, bit for bit
+    /// (`EmbeddingGemmaImageTensorTests`).
+    ///
+    /// The image is decoded at full size, since the reference resizes once
+    /// from the whole picture: three bytes a pixel, 146 MB for a 48 MP
+    /// photo, and as much again while a JPEG's planes or a turned copy are
+    /// alive. Only the resized pixels become floats.
+    static func imageValues(
+        _ payload: ImagePayload, _ configuration: Gemma4ProcessorConfiguration
+    ) throws -> (values: [Float], height: Int, width: Int) {
+        let decoded = try ReferenceImage.pixels(payload)
+        let target = configuration.aspectPreservingTargetSize(
+            for: CGSize(width: decoded.width, height: decoded.height))
+        let resized = decoded.resized(
+            width: Int(target.width), height: Int(target.height), filter: .bicubic)
+        // transformers' `rescale`: the byte times 1/255 in double, then
+        // rounded to float. Dividing in float lands an ulp away for some.
+        let scale = 1.0 / 255.0
+        let levels = (0..<256).map { Float(Double($0) * scale) }
+        let count = resized.rgb.count
+        let values = [Float](unsafeUninitializedCapacity: count) { values, initialized in
+            resized.rgb.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                levels.withUnsafeBufferPointer { levels in
+                    // A `while` loop over pointers: unoptimised, mapping the
+                    // bytes one closure call each took longer than the resize.
+                    guard let bytes = bytes.bindMemory(to: UInt8.self).baseAddress,
+                        let levels = levels.baseAddress, let values = values.baseAddress
+                    else { return }
+                    var index = 0
+                    while index < count {
+                        (values + index).initialize(to: levels[Int(bytes[index])])
+                        index &+= 1
+                    }
+                    initialized = count
+                }
+            }
         }
-        let layout = CGBitmapInfo(
-            rawValue: (image.bitmapInfo.rawValue & ~CGBitmapInfo.alphaInfoMask.rawValue)
-                | alpha.rawValue)
-        return CGImage(
-            width: image.width, height: image.height,
-            bitsPerComponent: image.bitsPerComponent, bitsPerPixel: image.bitsPerPixel,
-            bytesPerRow: image.bytesPerRow, space: sRGB, bitmapInfo: layout,
-            provider: provider, decode: image.decode,
-            shouldInterpolate: image.shouldInterpolate, intent: image.renderingIntent)
+        return (values, resized.height, resized.width)
     }
 
     /// `[frames, 3, H, W]` pixels of one video, as `EmbeddingGemma2VideoProcessor`
