@@ -153,11 +153,16 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
             // identity scheme short of hashing the files.
             tokenizerVersion: configuration.modelIdentity ?? configuration.model.identity,
             preprocessingVersion: effectivePreprocessingVersion,
-            // As it is embedded: the vision-language backend ends an
-            // instruction in punctuation (`punctuated(_:)`). One that already
-            // ended so names the space it always named.
+            // As it is embedded: the vision-language backend's own system
+            // prompt for it (`systemPrompt(for:)`). One that already ended
+            // in punctuation names the space it always named, and so does
+            // none. A blank one does not: it was an empty system message and
+            // is the default prompt now, and under its old name an index of
+            // the one would be opened and filled with the other. None hashes
+            // to that old name as well, so a blank one is recorded as the
+            // default's text, not as none.
             documentInstruction: isVisual
-                ? configuration.documentInstruction.map(Self.punctuated)
+                ? configuration.documentInstruction.map { Self.systemPrompt(for: $0) }
                 : configuration.documentInstruction,
             pooling: "last-token",
             normalized: true,
@@ -507,7 +512,7 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
     ) async throws -> EmbeddingOutput {
         let primary = Self.userInput(
             text: text, images: images, videos: videos,
-            instruction: instruction(for: role).map(Self.punctuated))
+            systemPrompt: Self.systemPrompt(for: instruction(for: role)))
 
         do {
             return try await pool(primary, container: container)
@@ -741,15 +746,26 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
         }
     }
 
+    /// The system prompt the vision-language backend embeds under for
+    /// `instruction`: ``punctuated(_:)``, or the default for none and for one
+    /// of nothing but whitespace, as the reference's
+    /// `instruction or self.default_instruction` has it.
+    ///
+    /// The one place it is decided: the descriptor names a document
+    /// instruction by this, so what is embedded and what the space is called
+    /// cannot part.
+    static func systemPrompt(for instruction: String?) -> String {
+        guard let instruction else { return qwen3VLDefaultInstruction }
+        let punctuated = punctuated(instruction)
+        return punctuated.isEmpty ? qwen3VLDefaultInstruction : punctuated
+    }
+
     private static func userInput(
-        text: String, images: [UserInput.Image], videos: [UserInput.Video], instruction: String?
+        text: String, images: [UserInput.Image], videos: [UserInput.Video], systemPrompt: String
     ) -> UserInput {
-        // An instruction of nothing but whitespace is none, as it is to the
-        // reference's `instruction or self.default_instruction`.
-        let instruction = instruction.flatMap { $0.isEmpty ? nil : $0 }
-        return UserInput(
+        UserInput(
             chat: [
-                .system(instruction ?? qwen3VLDefaultInstruction),
+                .system(systemPrompt),
                 .user(text, images: images, videos: videos),
             ],
             additionalContext: [
