@@ -153,7 +153,12 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
             // identity scheme short of hashing the files.
             tokenizerVersion: configuration.modelIdentity ?? configuration.model.identity,
             preprocessingVersion: effectivePreprocessingVersion,
-            documentInstruction: configuration.documentInstruction,
+            // As it is embedded: the vision-language backend ends an
+            // instruction in punctuation (`punctuated(_:)`). One that already
+            // ended so names the space it always named.
+            documentInstruction: isVisual
+                ? configuration.documentInstruction.map(Self.punctuated)
+                : configuration.documentInstruction,
             pooling: "last-token",
             normalized: true,
             dimensions: resolvedDimensions)
@@ -502,7 +507,7 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
     ) async throws -> EmbeddingOutput {
         let primary = Self.userInput(
             text: text, images: images, videos: videos,
-            instruction: instruction(for: role))
+            instruction: instruction(for: role).map(Self.punctuated))
 
         do {
             return try await pool(primary, container: container)
@@ -715,10 +720,34 @@ public actor MLXEmbeddingProvider: EmbeddingProvider {
         }
     }
 
+    /// An instruction as Qwen3-VL-Embedding's own script puts it in the
+    /// system prompt: `format_model_input` strips it and, unless its last
+    /// character is punctuation (a Unicode category `P…`), appends a period.
+    /// "Find the product in this photo" was embedded as written, a prompt
+    /// the model was not given in training; the reference embeds
+    /// "Find the product in this photo.".
+    ///
+    /// The vision-language backend only: Qwen3-Embedding's
+    /// `get_detailed_instruct` and the rerankers' scripts add nothing.
+    static func punctuated(_ instruction: String) -> String {
+        let stripped = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = stripped.unicodeScalars.last else { return stripped }
+        switch last.properties.generalCategory {
+        case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+            .initialPunctuation, .finalPunctuation, .otherPunctuation:
+            return stripped
+        default:
+            return stripped + "."
+        }
+    }
+
     private static func userInput(
         text: String, images: [UserInput.Image], videos: [UserInput.Video], instruction: String?
     ) -> UserInput {
-        UserInput(
+        // An instruction of nothing but whitespace is none, as it is to the
+        // reference's `instruction or self.default_instruction`.
+        let instruction = instruction.flatMap { $0.isEmpty ? nil : $0 }
+        return UserInput(
             chat: [
                 .system(instruction ?? qwen3VLDefaultInstruction),
                 .user(text, images: images, videos: videos),
