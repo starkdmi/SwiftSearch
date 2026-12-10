@@ -524,7 +524,7 @@ public actor EmbeddingGemma2Provider: EmbeddingProvider {
     /// What cannot be relabelled is read as Core Image reads it: grey and
     /// other colour models colour-managed, and an alpha ImageIO has already
     /// premultiplied divided back out, its fully transparent pixels black.
-    private static func decodedImage(_ payload: ImagePayload) throws -> CIImage {
+    static func decodedImage(_ payload: ImagePayload) throws -> CIImage {
         let source: CGImageSource?
         switch payload {
         case .fileURL(let url): source = CGImageSourceCreateWithURL(url as CFURL, nil)
@@ -559,10 +559,18 @@ public actor EmbeddingGemma2Provider: EmbeddingProvider {
     /// RGB or CoreGraphics refuses the layout. A premultiplied alpha is left
     /// alone: the colour is already scaled by it, and skipping it would
     /// darken every translucent pixel.
+    ///
+    /// The relabelled image is built over a copy of the decoded bytes, not over
+    /// `image`'s own data provider. That provider is ImageIO's, and on macOS
+    /// 27.2 a second image built on it — even with the same layout and colour
+    /// space — draws correctly in Core Graphics and renders as zeros in Core
+    /// Image, so every pixel reached the model black. The copy is 4 bytes a
+    /// pixel, beside the ~32 the float render already takes.
     private static func storedRGB(_ image: CGImage) -> CGImage? {
         guard image.colorSpace?.model == .rgb,
             let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
-            let provider = image.dataProvider
+            let bytes = image.dataProvider?.data,
+            let provider = CGDataProvider(data: bytes)
         else { return nil }
         let alpha: CGImageAlphaInfo
         switch image.alphaInfo {
