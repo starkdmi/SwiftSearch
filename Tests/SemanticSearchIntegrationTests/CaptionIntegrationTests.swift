@@ -135,11 +135,33 @@ final class CaptionIntegrationTests: XCTestCase {
                 sha256, name)
         }
 
-        // SmolVLM's captions are of another picture than before; the others'
-        // are not, and keep their fingerprint.
-        typealias Configuration = MLXImageCaptioner.Configuration
-        XCTAssertTrue(Configuration.isSmolVLM(MLXImageCaptioner.smolVLM2))
-        XCTAssertFalse(Configuration.isSmolVLM(MLXImageCaptioner.lfm25VL450M))
+    }
+
+    /// Pure. Captions made before a tiling canvas was given the whole
+    /// picture are not kept — whatever the checkpoint is called. Whether a
+    /// model has a canvas is in its files, the fingerprint is asked for
+    /// before they are read, and going by the name let a SmolVLM checkpoint
+    /// in a directory called something else keep captions of the reduced
+    /// picture beside new ones of the whole.
+    func testEarlierCaptionsAreNotKeptUnderAnyName() async {
+        let models: [ModelReference] = [
+            MLXImageCaptioner.smolVLM2, MLXImageCaptioner.lfm25VL450M, "/models/captioner",
+        ]
+        for model in models {
+            let configuration = MLXImageCaptioner.Configuration(model: model)
+            // The fingerprint as it was computed before the change.
+            let earlier = StableHash.of { hasher in
+                hasher.append("mlx.caption.v1")
+                hasher.append(configuration.model.identity)
+                hasher.append(configuration.prompt)
+                hasher.append(configuration.maximumTokens)
+                hasher.append(configuration.maximumDimension)
+                hasher.append("greedy")
+            }
+            let fingerprint = await MLXImageCaptioner(configuration: configuration)
+                .configurationFingerprint
+            XCTAssertNotEqual(fingerprint, earlier, configuration.model.identity)
+        }
     }
 
     func testCaptionsARenderedScene() async throws {

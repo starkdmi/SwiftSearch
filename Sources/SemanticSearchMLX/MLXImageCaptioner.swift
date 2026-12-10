@@ -57,10 +57,6 @@ public actor MLXImageCaptioner: ImageCaptioner {
             model.identity.lowercased().contains("lfm2")
         }
 
-        static func isSmolVLM(_ model: ModelReference) -> Bool {
-            model.identity.lowercased().contains("smolvlm")
-        }
-
         /// `prompt` defaults to the model's own (``defaultPrompt(for:)``).
         public init(
             model: ModelReference = MLXImageCaptioner.defaultModel,
@@ -119,21 +115,19 @@ public actor MLXImageCaptioner: ImageCaptioner {
 
     public var configurationFingerprint: String {
         StableHash.of { hasher in
-            hasher.append("mlx.caption.v1")
+            // v2: a model with a tiling canvas is given the whole picture,
+            // where under v1 it was reduced first (`onCanvas`). Which models
+            // have a canvas is read from their files, and this is asked
+            // before there are any: a SmolVLM checkpoint in a directory
+            // named for something else has to get a new fingerprint too.
+            // So every model's does, and a model without a canvas writes
+            // the same captions once more.
+            hasher.append("mlx.caption.v2")
             hasher.append(configuration.model.identity)
             hasher.append(configuration.prompt)
             hasher.append(configuration.maximumTokens)
             hasher.append(configuration.maximumDimension)
             hasher.append("greedy")
-            // SmolVLM's captions were of an image reduced before it was put
-            // on the canvas; they are of the image itself now. Appended for
-            // it alone, so the others' fingerprints stay as they were. By
-            // the name, as the prompt is chosen: the canvas is only known
-            // once the model's files are, and a fingerprint cannot wait for
-            // them.
-            if Configuration.isSmolVLM(configuration.model) {
-                hasher.append("canvas.full-size")
-            }
         }
     }
 
