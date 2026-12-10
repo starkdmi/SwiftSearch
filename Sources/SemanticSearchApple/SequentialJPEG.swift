@@ -21,6 +21,13 @@ import Foundation
 /// cut short anywhere before its last marker, which Pillow refuses to open —
 /// returns `nil`, and the caller reads the file with ImageIO.
 ///
+/// So does a damaged scan: one whose data ends before its blocks do, or
+/// whose restart markers are out of turn. Pillow opens those. libjpeg pads
+/// the data with zeros, leaves the blocks it has nothing for grey, guesses
+/// from a restart marker how many intervals were lost, and warns; what
+/// Pillow shows is that recovery, which is not reproduced here. The output
+/// is the reference's or there is none.
+///
 /// libjpeg-turbo (https://libjpeg-turbo.org) is based in part on the work of
 /// the Independent JPEG Group; the repository's `NOTICE` has both notices.
 enum SequentialJPEG {
@@ -342,9 +349,13 @@ private struct Decoder {
     // Entropy-coded segment reader.
     var bitBuffer: UInt64 = 0
     var bitCount = 0
-    var hitMarker = false
-    /// The data ended inside an entropy-coded segment.
-    var truncated = false
+    /// The segment's data has ended, at a marker or with the stream. The
+    /// reader supplies zeros from there on.
+    var segmentEnded = false
+    /// How many of the buffered bits are those zeros. They sit behind the
+    /// segment's own bits, so one has been decoded as data exactly when
+    /// fewer bits than this are left (`decodeMCUs`).
+    var padding = 0
 
     init(bytes: UnsafeBufferPointer<UInt8>) {
         self.bytes = bytes
@@ -604,13 +615,17 @@ private struct Decoder {
         coefficients: UnsafeMutablePointer<Int>, workspace: UnsafeMutablePointer<Int32>
     ) -> Bool {
         var restartsLeft = restartInterval
+        // Restart markers count from RST0 in each scan and start over
+        // after RST7.
+        var restartMarker: UInt8 = 0xD0
         var mcuY = 0
         while mcuY < mcusY {
             var mcuX = 0
             while mcuX < mcusX {
                 if restartInterval > 0 {
                     if restartsLeft == 0 {
-                        guard processRestart() else { return false }
+                        guard processRestart(expecting: restartMarker) else { return false }
+                        restartMarker = restartMarker == 0xD7 ? 0xD0 : restartMarker &+ 1
                         var member = 0
                         while member < memberCount {
                             members[member].dcPredictor = 0
@@ -629,17 +644,20 @@ private struct Decoder {
                     while by < blocksY {
                         var bx = 0
                         while bx < blocksX {
-                            // The stream ended inside this block: stop here.
-                            // Past its end the reader supplies zero bits,
-                            // which decode as valid blocks, and a photograph
-                            // cut short would be decoded to its last row
-                            // only to be refused.
+                            // A block that took bits its segment does not
+                            // have ends the decode. The zeros the reader
+                            // supplies there decode as valid blocks, of a
+                            // picture that is nobody's: libjpeg finishes the
+                            // MCU on zeros too, but then leaves the rest of
+                            // the interval grey, and that is what Pillow
+                            // shows. It is also where a stream cut short
+                            // stops, rather than at its last row.
                             guard
                                 decodeBlock(
                                     dc: members[member].dc, ac: members[member].ac,
                                     predictor: &members[member].dcPredictor,
                                     into: coefficients),
-                                !truncated
+                                bitCount >= padding
                             else { return false }
                             inverseDCT(
                                 coefficients, quant: members[member].quant,
@@ -659,45 +677,49 @@ private struct Decoder {
             }
             mcuY &+= 1
         }
-        return !truncated
+        return true
     }
 
     mutating func resetBits() {
         bitBuffer = 0
         bitCount = 0
-        hitMarker = false
+        segmentEnded = false
+        padding = 0
     }
 
-    /// Discards the rest of the byte and the RSTn marker that should follow.
-    mutating func processRestart() -> Bool {
+    /// Discards what is left of the interval and the restart marker after
+    /// it, which has to be `marker`. From one out of turn libjpeg guesses
+    /// whether intervals were lost or the marker is damaged, and skips ahead
+    /// or carries on accordingly; reading it as the one expected decodes
+    /// another picture than that.
+    mutating func processRestart(expecting marker: UInt8) -> Bool {
         resetBits()
-        guard let marker = nextMarker(), (0xD0...0xD7).contains(marker) else { return false }
-        return true
+        return nextMarker() == marker
     }
 
     @inline(__always)
     mutating func fill() {
         while bitCount <= 56 {
             var byte: UInt8 = 0
-            if !hitMarker, position >= bytes.count {
-                truncated = true
-            } else if !hitMarker {
-                byte = bytes[position]
-                if byte == 0xFF {
-                    if position + 1 < bytes.count, bytes[position + 1] == 0x00 {
+            if !segmentEnded {
+                if position >= bytes.count {
+                    segmentEnded = true
+                } else {
+                    byte = bytes[position]
+                    if byte != 0xFF {
+                        position += 1
+                    } else if position + 1 < bytes.count, bytes[position + 1] == 0x00 {
                         position += 2
                     } else {
-                        // A marker ends the entropy-coded data. libjpeg feeds
-                        // zeros from here on, and so does this reader. Half a
-                        // marker is the end of a stream cut short.
-                        if position + 1 >= bytes.count { truncated = true }
-                        hitMarker = true
+                        // A marker, or half of one where the stream was cut,
+                        // ends the entropy-coded data. It is left for
+                        // `nextMarker` to read.
+                        segmentEnded = true
                         byte = 0
                     }
-                } else {
-                    position += 1
                 }
             }
+            if segmentEnded { padding &+= 8 }
             bitBuffer |= UInt64(byte) &<< UInt64(56 &- bitCount)
             bitCount &+= 8
         }

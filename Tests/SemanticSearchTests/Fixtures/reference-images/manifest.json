@@ -164,6 +164,13 @@
       "sha256": "b84e09a53710c75defd2c90c7b70bb6d0cd9afa98a179897df581b74fbc377f9"
     },
     {
+      "file": "ycc420-restart-each-64x48.jpg",
+      "width": 64,
+      "height": 48,
+      "sequential": true,
+      "sha256": "d88949357e21f9a68f3b302832d57fc654eef41803e51b5529da6fed4b0592af"
+    },
+    {
       "file": "ycc420-scans-45x38.jpg",
       "width": 45,
       "height": 38,
