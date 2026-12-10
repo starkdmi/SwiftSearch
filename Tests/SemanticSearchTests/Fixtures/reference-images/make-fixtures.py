@@ -168,6 +168,11 @@ def files():
             pillow_jpeg(picture(40, 40), quality=80, subsampling=1, restart_marker_rows=1),
             True,
         ),
+        # Eleven restart markers: they count RST0 to RST7 and start over.
+        "ycc420-restart-each-64x48.jpg": (
+            pillow_jpeg(picture(64, 48), quality=80, subsampling=2, restart_marker_blocks=1),
+            True,
+        ),
         "gray-q80-50x37.jpg": (pillow_jpeg(picture(50, 37).convert("L"), quality=80), True),
         "rgb-q90-33x29.jpg": (pillow_jpeg(picture(33, 29), quality=90, keep_rgb=True), True),
         "ycc420-7x5.jpg": (pillow_jpeg(picture(7, 5), quality=90, subsampling=2), True),

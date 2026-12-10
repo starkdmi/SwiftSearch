@@ -158,12 +158,104 @@ struct ReferenceImageTests {
         }
     }
 
+    /// A sequential fixture's bytes, where its last scan's data starts and
+    /// where its end marker does.
+    static func scanData(_ name: String) throws -> (bytes: [UInt8], start: Int, end: Int) {
+        let bytes = [UInt8](try Data(contentsOf: fixture(name)))
+        let end = bytes.count - 2
+        try #require(bytes[end] == 0xFF && bytes[end + 1] == 0xD9, "\(name) ends in EOI")
+        // In a scan's data 0xFF is followed by a stuffed zero or a restart
+        // marker's code, so the last 0xFF 0xDA is the last scan's header.
+        let header = try #require(
+            (0..<end - 1).last { bytes[$0] == 0xFF && bytes[$0 + 1] == 0xDA },
+            "\(name) has a scan")
+        let length = Int(bytes[header + 2]) << 8 | Int(bytes[header + 3])
+        return (bytes, header + 2 + length, end)
+    }
+
+    static func decode(_ bytes: [UInt8], without range: Range<Int>) -> Data? {
+        var bytes = bytes
+        bytes.removeSubrange(range)
+        return SequentialJPEG.decode(Data(bytes))?.rgb
+    }
+
+    /// Pillow opens a file like these, and shows libjpeg's recovery: the
+    /// block the data ran out in finished on zeros, the rest of the scan
+    /// grey. Past a marker the reader supplies zeros, they decode as valid
+    /// blocks, and the decoder returned a third picture: 4,351 of 8,601
+    /// values off Pillow's for one of these files without 600 of its bytes.
+    @Test("A scan whose data ends before its blocks do is refused")
+    func scansThatEndEarlyAreRefused() throws {
+        for name in [
+            "ycc420-q75-61x47.jpg", "gray-q80-50x37.jpg", "ycc420-restart-53x41.jpg",
+            "ycc420-scans-45x38.jpg",
+        ] {
+            let (bytes, start, end) = try Self.scanData(name)
+            let whole = try #require(SequentialJPEG.decode(Data(bytes))?.rgb, "\(name)")
+            // Any number of bytes gone from the end of the data takes at
+            // least one bit of the last block with it.
+            for missing in 1..<(end - start) {
+                #expect(
+                    Self.decode(bytes, without: (end - missing)..<end) == nil,
+                    "\(name) without the last \(missing) bytes of its data")
+            }
+            // Bytes no block needs are passed over, as libjpeg passes over
+            // them: nothing is refused for what follows its data.
+            var extended = bytes
+            extended.insert(contentsOf: [0x12, 0x34, 0x56], at: end)
+            #expect(SequentialJPEG.decode(Data(extended))?.rgb == whole, "\(name)")
+        }
+    }
+
+    /// From a restart marker out of turn libjpeg guesses what was lost, and
+    /// Pillow shows the guess. Any restart marker was taken for the one
+    /// expected, which is another picture again.
+    @Test("Restart markers are read in turn, RST0 after RST7, or the scan is refused")
+    func restartMarkersAreReadInTurn() throws {
+        for name in [
+            "ycc420-restart-53x41.jpg", "ycc422-restart-rows-40x40.jpg",
+            "ycc420-restart-each-64x48.jpg",
+        ] {
+            let (bytes, start, end) = try Self.scanData(name)
+            #expect(SequentialJPEG.decode(Data(bytes)) != nil, "\(name)")
+            let markers = (start..<end).filter {
+                bytes[$0] == 0xFF && (0xD0...0xD7).contains(bytes[$0 + 1])
+            }
+            try #require(markers.count >= 3, "\(name)")
+            for (index, at) in markers.enumerated() {
+                #expect(bytes[at + 1] == 0xD0 + UInt8(index % 8), "\(name) marker \(index)")
+                // Numbered as the next, the one after it, and the last.
+                for step: UInt8 in [1, 2, 7] {
+                    var renumbered = bytes
+                    renumbered[at + 1] = 0xD0 + (bytes[at + 1] - 0xD0 + step) % 8
+                    #expect(
+                        SequentialJPEG.decode(Data(renumbered)) == nil,
+                        "\(name) marker \(index) as RST\(renumbered[at + 1] - 0xD0)")
+                }
+                // Gone: its interval runs into the next one's data.
+                #expect(
+                    Self.decode(bytes, without: at..<(at + 2)) == nil,
+                    "\(name) without marker \(index)")
+                // The data after it gone: two markers back to back.
+                let next = index + 1 < markers.count ? markers[index + 1] : end
+                #expect(
+                    Self.decode(bytes, without: (at + 2)..<next) == nil,
+                    "\(name) without the data after marker \(index)")
+            }
+        }
+        // The fixture the count starts over in.
+        let (bytes, start, end) = try Self.scanData("ycc420-restart-each-64x48.jpg")
+        #expect(
+            (start..<end).filter { bytes[$0] == 0xFF && (0xD0...0xD7).contains(bytes[$0 + 1]) }
+                .count == 11)
+    }
+
     /// The decoder reads untrusted files through unchecked pointers: a byte
     /// changed anywhere — a table length, a sampling factor, a Huffman count,
     /// the entropy-coded data — must end in pixels of the frame's size or in
     /// `nil`. Only a sanitizer sees a read or write out of bounds, so this is
     /// the case to run under `swift test --sanitize=address`; there, every
-    /// fixture with eight values a byte, 311,110 streams, decoded clean.
+    /// fixture with eight values a byte, 328,139 streams, decoded clean.
     @Test("A corrupted stream decodes to a frame or to nothing")
     func corruptedStreamsDoNotTrap() throws {
         for name in ["ycc411-q85-45x38.jpg", "ycc420-restart-53x41.jpg", "gray-q80-50x37.jpg"] {
