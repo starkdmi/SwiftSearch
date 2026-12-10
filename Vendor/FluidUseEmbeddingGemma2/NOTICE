@@ -18,8 +18,9 @@ Modified by the SwiftSearch authors. Vendor/README.md lists the changes,
 each of which is marked in the files.
 
 EmbeddingGemma2Vision.swift's image resize, `precisionBits` through `cubic`,
-is a port of libImaging/Resample.c from Pillow 12.3.0
-(https://github.com/python-pillow/Pillow), which is licensed as follows.
+is a port of libImaging/Resample.c from Pillow 12.3.0, with the order of its
+two passes from Pillow 13.0.0 (https://github.com/python-pillow/Pillow),
+which is licensed as follows.
 
     The Python Imaging Library (PIL) is
 

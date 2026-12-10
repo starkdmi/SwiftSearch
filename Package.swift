@@ -226,6 +226,8 @@ let package = Package(
                 // `Gemma4ProcessorConfiguration`, to hold EmbeddingGemma 2's
                 // image tensor to the reference's without loading the model.
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
+                // Its image resize, held to `ReferenceImage`'s.
+                "FluidUseEmbeddingGemma2",
                 .product(name: "Hub", package: "swift-transformers"),
             ],
             resources: [.copy("Fixtures")],

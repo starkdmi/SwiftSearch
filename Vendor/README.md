@@ -47,7 +47,9 @@ Changes, each marked in the files:
    280 tokens; the packed function only when asked, since it computes rotary
    angles in fp16 and a text's vector would depend on its batch.
 4. Matching the reference: images resized as transformers' PIL backend does (a
-   port of Pillow's resampler, under its MIT-CMU licence — see `NOTICE`); the
+   port of Pillow's resampler, under its MIT-CMU licence — see `NOTICE` — with
+   its two passes in the order Pillow 13 runs them, which
+   `CoreMLImageResizeTests` holds to `ReferenceImage`'s resampler); the
    tokenizer's added tokens split out of text; media placeholders typed in
    text looked up as padding; untruncated token ids, with embedding of id
    sequences the caller built; one sequence of text followed by images.
