@@ -203,9 +203,12 @@ public actor CoreMLEmbeddingGemma2Provider: EmbeddingProvider {
     /// functions run is in `weightsVariant`. Packing is in neither: it is off
     /// by default, and on, a text's vector depends on the batch it came in,
     /// which no name can describe.
+    ///
+    /// v2: a sequential JPEG is decoded as libjpeg-turbo decodes it, not as
+    /// ImageIO does (`ReferenceImage`).
     private var preprocessingVersion: String {
         [
-            "eg2-coreml.v1",
+            "eg2-coreml.v2",
             // The conversion's cap, prompt and specials included; a cut keeps
             // <bos>, the head and <eos>.
             "max512.keep-bos-head-eos",
