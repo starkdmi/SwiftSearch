@@ -246,8 +246,8 @@ public final class EmbeddingGemma2Vision: Sendable {
         return pixels
     }
 
-    // From here to `cubic`: Pillow's resampler, ported from libImaging/Resample.c (Pillow 12.3.0) under the
-    // MIT-CMU License, whose permission notice is in NOTICE.
+    // From here to `cubic`: Pillow's resampler, ported from libImaging/Resample.c (Pillow 12.3.0, the order of its
+    // passes from 13.0.0) under the MIT-CMU License, whose permission notice is in NOTICE.
     //   Copyright © 1997-2011 by Secret Labs AB
     //   Copyright © 1995-2011 by Fredrik Lundh and contributors
     //   Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
@@ -257,8 +257,12 @@ public final class EmbeddingGemma2Vision: Sendable {
 
     /// RGBX8 `pixels` of `width` x `height` resized to `targetWidth` x `targetHeight` as Pillow's
     /// `Image.resize(size, BICUBIC)` does it: the antialiased bicubic filter (a = -0.5) widened by the scale, 22-bit
-    /// fixed-point weights, the horizontal pass first and rounded to 8 bits before the vertical one. The same size is
-    /// returned untouched, as the processor skips it.
+    /// fixed-point weights, two passes with the first rounded to 8 bits before the second. The same size is returned
+    /// untouched, as the processor skips it.
+    ///
+    /// The passes run in Pillow 13's order: the horizontal one first, unless the height loses more than twice as many
+    /// pixels as the width, and then the vertical one. Before 13.0.0 Pillow always ran the horizontal pass first, so
+    /// for such a size, a tall page brought to a squarer one, an earlier Pillow gives other bytes.
     ///
     /// That is the resize of transformers' PIL backend (`Gemma4ImageProcessorPil`). With torchvision installed,
     /// transformers picks `Gemma4ImageProcessor` instead, whose `tvF.resize(antialias=True)` is PyTorch's kernel: a
@@ -269,20 +273,33 @@ public final class EmbeddingGemma2Vision: Sendable {
         var image = pixels
         var imageHeight = height
         var vertical = coefficients(input: height, output: targetHeight)
+        // Resample.c: "If height is being scaled down more than twice the amount the width is, run the vertical pass
+        // first".
+        let verticalFirst = height - targetHeight > 0 && height - targetHeight > (width - targetWidth) * 2
+        if verticalFirst {
+            // Columns, `width` pixels apart in both.
+            image = pass(
+                image, lines: width, outputs: targetHeight, coefficients: vertical,
+                inputOffset: 0, inputLine: 4, inputTap: width * 4,
+                outputLine: 4, outputStep: width * 4)
+            imageHeight = targetHeight
+        }
         if targetWidth != width {
-            // Only the source rows the vertical pass reads, as Pillow crops them before the horizontal pass.
-            let first = vertical.first[0]
-            let last = vertical.first[targetHeight - 1] + vertical.count[targetHeight - 1]
+            var first = 0
+            if !verticalFirst {
+                // Only the source rows the vertical pass reads, as Pillow crops them before the horizontal pass.
+                first = vertical.first[0]
+                imageHeight = vertical.first[targetHeight - 1] + vertical.count[targetHeight - 1] - first
+                vertical.first = vertical.first.map { $0 - first }
+            }
             let horizontal = coefficients(input: width, output: targetWidth)
             // Rows of `width` pixels in, rows of `targetWidth` out.
             image = pass(
-                image, lines: last - first, outputs: targetWidth, coefficients: horizontal,
+                image, lines: imageHeight, outputs: targetWidth, coefficients: horizontal,
                 inputOffset: first * width * 4, inputLine: width * 4, inputTap: 4,
                 outputLine: targetWidth * 4, outputStep: 4)
-            imageHeight = last - first
-            vertical.first = vertical.first.map { $0 - first }
         }
-        if targetHeight != height {
+        if !verticalFirst, targetHeight != height {
             // Columns, `targetWidth` pixels apart in both.
             image = pass(
                 image, lines: targetWidth, outputs: targetHeight, coefficients: vertical,

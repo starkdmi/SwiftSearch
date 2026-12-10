@@ -205,7 +205,8 @@ public actor CoreMLEmbeddingGemma2Provider: EmbeddingProvider {
     /// which no name can describe.
     ///
     /// v2: a sequential JPEG is decoded as libjpeg-turbo decodes it, not as
-    /// ImageIO does (`ReferenceImage`).
+    /// ImageIO does (`ReferenceImage`), and the resize runs its passes in
+    /// Pillow 13's order, which for a tall picture is not Pillow 12's.
     private var preprocessingVersion: String {
         [
             "eg2-coreml.v2",
