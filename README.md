@@ -319,6 +319,11 @@ MIT, see [LICENSE](LICENSE). Vendored code keeps its own licence: USearch,
 NumKong and FluidUse are Apache-2.0, and the FluidUse image resize is a port
 of Pillow's (MIT-CMU).
 
+`SemanticSearchApple` carries two ports of its own, so that a model is shown
+the pixels its reference pipeline shows it: a sequential JPEG decoder that
+follows libjpeg-turbo's arithmetic, and Pillow's resampler. Pillow's MIT-CMU
+notice and the Independent JPEG Group's are in [NOTICE](NOTICE).
+
 The models are downloaded, not distributed with the package, under their own
 terms:
 

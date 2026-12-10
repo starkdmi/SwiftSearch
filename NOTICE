@@ -1,0 +1,136 @@
+Third-party notices for this package's own sources
+
+Two files under Sources/SemanticSearchApple reproduce, in Swift, the
+arithmetic of other software, so that images are decoded and resized exactly
+as a model's reference pipeline decodes and resizes them. Their notices
+follow. Vendored code under Vendor/ carries its own licence files;
+Vendor/README.md describes it.
+
+
+Pillow
+======
+
+Sources/SemanticSearchApple/PillowResampling.swift is a port of the 8-bit
+resampler in src/libImaging/Resample.c of Pillow 13.0.0
+(https://github.com/python-pillow/Pillow): its coefficient computation, its
+two fixed-point passes and the order it runs them in, for the bicubic and
+Lanczos filters and three-channel images. Pillow is licensed as follows.
+
+    The Python Imaging Library (PIL) is
+
+        Copyright © 1997-2011 by Secret Labs AB
+        Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+    Pillow is the friendly PIL fork. It is
+
+        Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+    Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+    By obtaining, using, and/or copying this software and/or its associated
+    documentation, you agree that you have read, understood, and will comply
+    with the following terms and conditions:
+
+    Permission to use, copy, modify and distribute this software and its
+    documentation for any purpose and without fee is hereby granted,
+    provided that the above copyright notice appears in all copies, and that
+    both that copyright notice and this permission notice appear in supporting
+    documentation, and that the name of Secret Labs AB or the author not be
+    used in advertising or publicity pertaining to distribution of the software
+    without specific, written prior permission.
+
+    SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+    SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+    IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+    INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+    OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+    PERFORMANCE OF THIS SOFTWARE.
+
+
+libjpeg-turbo and the Independent JPEG Group's software
+=======================================================
+
+This software is based in part on the work of the Independent JPEG Group.
+
+Sources/SemanticSearchApple/SequentialJPEG.swift is a JPEG decoder written
+for this package. It contains none of libjpeg-turbo's files; it follows the
+integer arithmetic of four of them, from libjpeg-turbo 3.2.0
+(https://libjpeg-turbo.org), so that its output equals that library's:
+
+    src/jidctint.c    the accurate integer inverse DCT, its constants and
+                      its range limit
+    src/jdsample.c    the "fancy" chroma upsampling
+    src/jdcolor.c     the YCbCr to RGB conversion and its tables
+    src/jdhuff.c      the derivation of Huffman decoding tables, and the
+                      order of coefficients in a block
+
+Those files are part of the libjpeg API library, which libjpeg-turbo
+distributes under the IJG License. Their copyright lines:
+
+    jidctint.c
+        Copyright (C) 1991-1998, Thomas G. Lane.
+        Modification developed 2002-2018 by Guido Vollbeding.
+        libjpeg-turbo Modifications:
+        Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
+
+    jdsample.c
+        Copyright (C) 1991-1996, Thomas G. Lane.
+        libjpeg-turbo Modifications:
+        Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+        Copyright (C) 2010, 2015-2016, 2022, 2024-2026, D. R. Commander.
+        Copyright (C) 2015, Google, Inc.
+        Copyright (C) 2019-2020, Arm Limited.
+
+    jdcolor.c
+        Copyright (C) 1991-1997, Thomas G. Lane.
+        Modified 2011 by Guido Vollbeding.
+        libjpeg-turbo Modifications:
+        Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+        Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024-2025, D. R. Commander.
+        Copyright (C) 2013, Linaro Limited.
+
+    jdhuff.c
+        Copyright (C) 1991-1997, Thomas G. Lane.
+        Lossless JPEG Modifications:
+        Copyright (C) 1999, Ken Murchison.
+        libjpeg-turbo Modifications:
+        Copyright (C) 2009-2011, 2016, 2018-2019, 2022, D. R. Commander.
+        Copyright (C) 2018, Matthias Räncker.
+
+The IJG License, from libjpeg-turbo's README.ijg:
+
+    The authors make NO WARRANTY or representation, either express or implied,
+    with respect to this software, its quality, accuracy, merchantability, or
+    fitness for a particular purpose.  This software is provided "AS IS", and you,
+    its user, assume the entire risk as to its quality and accuracy.
+
+    This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+    All Rights Reserved except as specified below.
+
+    Permission is hereby granted to use, copy, modify, and distribute this
+    software (or portions thereof) for any purpose, without fee, subject to these
+    conditions:
+    (1) If any part of the source code for this software is distributed, then this
+    README file must be included, with this copyright and no-warranty notice
+    unaltered; and any additions, deletions, or changes to the original files
+    must be clearly indicated in accompanying documentation.
+    (2) If only executable code is distributed, then the accompanying
+    documentation must state that "this software is based in part on the work of
+    the Independent JPEG Group".
+    (3) Permission for use of this software is granted only if the user accepts
+    full responsibility for any undesirable consequences; the authors accept
+    NO LIABILITY for damages of any kind.
+
+    These conditions apply to any software derived from or based on the IJG code,
+    not just to the unmodified library.  If you use our work, you ought to
+    acknowledge us.
+
+    Permission is NOT granted for the use of any IJG author's name or company name
+    in advertising or publicity relating to this software or products derived from
+    it.  This software may be referred to only as "the Independent JPEG Group's
+    software".
+
+    We specifically permit and encourage the use of this software as the basis of
+    commercial products, provided that all warranty or liability claims are
+    assumed by the product vendor.
